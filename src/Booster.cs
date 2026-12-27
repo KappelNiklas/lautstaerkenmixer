@@ -12,7 +12,11 @@ namespace Mixer
     sealed class Booster
     {
         /// <summary>Lautstärke des Originals während der Verstärkung. Krummer Wert, damit er eindeutig von uns stammt.</summary>
+#if TEST
+        public const float Attenuation = 0.0137f; // anderer Wert, damit ein nebenher laufender Mixer nicht eingreift
+#else
         public const float Attenuation = 0.0123f;
+#endif
 
         const int TargetFrames = 960;  // 20 ms Puffer
         const int MaxFrames = 3840;    // 80 ms: darüber wird verworfen, damit die Verzögerung nicht wächst

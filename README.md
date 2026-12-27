@@ -13,6 +13,9 @@ Stellt die Lautstärke jeder App einzeln von 0 % bis 200 % ein. Für Windows 11 
 - **Minimieren** legt das Fenster in die Taskleiste, **Schließen (X)** legt es als Symbol neben die Uhr.
 - **Klick auf das Symbol** zeigt nur die Regler, direkt über der Taskleiste. Ein Klick daneben oder Esc schließt sie wieder.
 - **Rechtsklick auf das Symbol**: Fenster öffnen oder ganz beenden.
+- **Nur die App im Fokus hören**: Alle anderen Apps sind stumm, bis du zu ihnen wechselst. Systemsounds bleiben an.
+  Bei Taskleiste, Desktop und Startmenü bleibt die zuletzt benutzte App hörbar. Das gilt pro Programm: Browser geben
+  den Ton aller Tabs gemeinsam aus, einzelne Tabs lassen sich von außen nicht trennen.
 - Klick auf den Prozentwert setzt die App auf 100 % zurück.
 - Verstärkungen über 100 % werden pro App gemerkt.
 

@@ -68,7 +68,7 @@ namespace Mixer
         readonly AppList rows;
         readonly Flyout flyout;
         readonly FrameworkElement empty, list;
-        readonly CheckBox autostart;
+        readonly CheckBox autostart, focusOnly;
         readonly Forms.NotifyIcon tray;
         readonly DispatcherTimer timer;
         readonly string hintFile;
@@ -93,6 +93,9 @@ namespace Mixer
             empty = (FrameworkElement)window.FindName("Empty");
             autostart = (CheckBox)window.FindName("Autostart");
             autostart.Click += delegate { SetAutostart(autostart.IsChecked == true); };
+            focusOnly = (CheckBox)window.FindName("FocusOnly");
+            focusOnly.ToolTip = FocusHint;
+            focusOnly.Click += delegate { engine.FocusOnly = focusOnly.IsChecked == true; };
             ((Button)window.FindName("ResetAll")).Click += delegate { rows.ResetAll(); };
             window.Closing += (o, e) => { e.Cancel = true; HideToTray(); };
 
@@ -129,6 +132,8 @@ namespace Mixer
             flyout.IsVisibleChanged += delegate { UpdateTimer(); };
             window.IsVisibleChanged += delegate { UpdateTimer(); };
         }
+
+        public const string FocusHint = "Alle anderen Apps sind stumm, bis du zu ihnen wechselst. Systemsounds bleiben an.";
 
         static Stream Resource(string name) { return Assembly.GetExecutingAssembly().GetManifestResourceStream(name); }
 
@@ -213,6 +218,7 @@ namespace Mixer
         void RefreshWindow(List<AppInfo> apps)
         {
             rows.Refresh(apps);
+            focusOnly.IsChecked = engine.FocusOnly;
             empty.Visibility = apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             list.Visibility = apps.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         }
@@ -225,7 +231,9 @@ namespace Mixer
     sealed class Flyout : Window
     {
         const double Gap = 12;
+        readonly AudioEngine engine;
         readonly AppList rows;
+        readonly CheckBox focusOnly = new CheckBox { Content = "Nur die App im Fokus hören", ToolTip = MixerWindow.FocusHint, HorizontalAlignment = HorizontalAlignment.Left };
         readonly TextBlock empty = new TextBlock { Text = "Gerade nutzt keine App den Ton.", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 12) };
         System.Drawing.Rectangle area;
         public DateTime HiddenAt { get; private set; }
@@ -236,6 +244,7 @@ namespace Mixer
 
         public Flyout(AudioEngine engine, Window owner)
         {
+            this.engine = engine;
             Title = "Lautstärken";
             Resources = owner.Resources; // dieselben Stile und Farben, auch beim Wechsel hell/dunkel
             FontFamily = owner.FontFamily;
@@ -256,7 +265,14 @@ namespace Mixer
             var content = new StackPanel { Margin = new Thickness(16, 8, 12, 8) };
             content.Children.Add(empty);
             content.Children.Add(panel);
-            Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false };
+            focusOnly.Click += delegate { engine.FocusOnly = focusOnly.IsChecked == true; };
+            var footer = new Border { Child = focusOnly, Padding = new Thickness(16, 12, 16, 12) };
+            footer.SetResourceReference(Border.BackgroundProperty, "Surface");
+            DockPanel.SetDock(footer, Dock.Bottom);
+            var layout = new DockPanel();
+            layout.Children.Add(footer);
+            layout.Children.Add(new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false });
+            Content = layout;
 
             SizeChanged += delegate { if (IsVisible) Place(); }; // eine App kam dazu oder verschwand
             Deactivated += delegate { Dismiss(); };
@@ -267,6 +283,7 @@ namespace Mixer
         public void Refresh(List<AppInfo> apps)
         {
             rows.Refresh(apps);
+            focusOnly.IsChecked = engine.FocusOnly;
             empty.Visibility = apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -332,6 +349,7 @@ namespace Mixer
             }
         }
     }
+
     /// <summary>Eine Zeile: Symbol, darüber Name und Prozentwert, darunter der Regler, rechts der Stummschalter.</summary>
     sealed class AppRow
     {
@@ -344,7 +362,7 @@ namespace Mixer
         readonly VolumeSlider slider;
         readonly Button percent, mute;
         readonly TextBlock name, problem;
-        bool updating, muted;
+        bool updating, muted, silenced;
         DateTime lastChange;
 
         public AppRow(AudioEngine engine, AppInfo app)
@@ -396,13 +414,13 @@ namespace Mixer
             Place(slider, 1, 1);
 
             mute = new Button { Padding = new Thickness(0), Width = 36, Height = 32, HorizontalAlignment = HorizontalAlignment.Right, FontFamily = Glyphs, FontSize = 17 };
-            mute.Click += delegate { lastChange = DateTime.UtcNow; ShowMuted(!muted); engine.SetMuted(key, muted); };
+            mute.Click += delegate { lastChange = DateTime.UtcNow; ShowMuted(!muted, silenced); engine.SetMuted(key, muted); };
             Place(mute, 1, 2);
 
             problem = new TextBlock { FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed };
             problem.SetResourceReference(TextBlock.ForegroundProperty, "BoostText");
             Place(problem, 2, 1);
-            ShowMuted(app.Muted);
+            ShowMuted(app.Muted, app.Silenced);
         }
 
         void Place(UIElement element, int row, int column)
@@ -429,7 +447,7 @@ namespace Mixer
             problem.Visibility = app.Problem == null ? Visibility.Collapsed : Visibility.Visible;
             // Während der Bedienung nicht mit einem noch veralteten Stand dazwischenfunken.
             if (slider.IsMouseCaptureWithin || DateTime.UtcNow - lastChange < TimeSpan.FromMilliseconds(800)) return;
-            ShowMuted(app.Muted);
+            ShowMuted(app.Muted, app.Silenced);
             ShowPercent(app.Percent);
         }
 
@@ -440,21 +458,22 @@ namespace Mixer
             updating = false;
             string text = value + " %";
             if (!text.Equals(percent.Content)) percent.Content = text;
-            percent.SetResourceReference(Control.ForegroundProperty, muted ? "Quiet" : value > 100 ? "BoostText" : "Text");
+            percent.SetResourceReference(Control.ForegroundProperty, muted || silenced ? "Quiet" : value > 100 ? "BoostText" : "Text");
         }
 
-        void ShowMuted(bool value)
+        void ShowMuted(bool value, bool inBackground)
         {
-            if (muted == value && mute.Content != null) return;
+            if (muted == value && silenced == inBackground && mute.Content != null) return;
             muted = value;
+            silenced = inBackground;
             mute.Content = value ? GlyphMuted : GlyphOn;
             mute.SetResourceReference(Control.ForegroundProperty, value ? "Text" : "Quiet");
             if (value) mute.SetResourceReference(Control.BackgroundProperty, "Track");
             else mute.ClearValue(Control.BackgroundProperty);
             mute.ToolTip = value ? "Ton einschalten" : "Stummschalten";
             AutomationProperties.SetName(mute, (string)mute.ToolTip);
-            name.SetResourceReference(TextBlock.ForegroundProperty, value ? "Quiet" : "Text");
-            slider.Opacity = value ? 0.35 : 1;
+            name.SetResourceReference(TextBlock.ForegroundProperty, value || silenced ? "Quiet" : "Text");
+            slider.Opacity = value || silenced ? 0.35 : 1;
         }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]

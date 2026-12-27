@@ -15,7 +15,7 @@ namespace Mixer
     {
         public string Key, Name, Path, Problem;
         public int Percent;
-        public bool Muted, CanBoost;
+        public bool Muted, CanBoost, Silenced;
         public float Peak;
     }
 
@@ -41,7 +41,8 @@ namespace Mixer
         {
             public string Key, Name, Path, Problem;
             public int Percent = 100;
-            public bool Muted;
+            public bool Muted;    // vom Nutzer stummgeschaltet
+            public bool Silenced; // stumm, weil eine andere App im Fokus ist
             public float Peak;
             public readonly List<Session> Sessions = new List<Session>();
             public readonly List<Booster> Boosters = new List<Booster>();
@@ -61,13 +62,32 @@ namespace Mixer
         readonly Dictionary<string, Session> sessions = new Dictionary<string, Session>();
         readonly Dictionary<string, App> apps = new Dictionary<string, App>();
         readonly Dictionary<string, int> boosts = new Dictionary<string, int>();
-        readonly string boostFile;
+        /// <summary>
+        /// Apps, die nicht der Nutzer, sondern der Fokus-Modus stummgeschaltet hat. Windows merkt sich "stumm" pro App;
+        /// die Liste liegt auf der Platte, damit es auch nach einem Absturz wieder aufgehoben wird.
+        /// </summary>
+        readonly HashSet<string> touched = new HashSet<string>();
+        readonly string boostFile, focusFile, touchedFile, onlyDevice;
+        readonly Func<uint> foregroundPid;
+        uint focusPid;
+        bool focusApplied;
         IMMDeviceEnumerator enumerator;
 
-        public AudioEngine(string dataFolder)
+        // Diese Programme leiten den Ton anderer Apps weiter; stumm geschaltet wäre gar nichts mehr zu hören.
+        static readonly string[] Routers = { "steelseriessonar.exe", "voicemeeter.exe", "voicemeeter_x64.exe", "voicemeeterpro.exe",
+            "voicemeeterpro_x64.exe", "voicemeeter8.exe", "voicemeeter8x64.exe", "wavelink.exe", "elgato.wavelink.exe" };
+
+        /// <param name="onlyDevice">Nur für Tests: beschränkt die Engine auf ein Wiedergabegerät.</param>
+        /// <param name="foregroundPid">Nur für Tests: ersetzt die Erkennung der App im Fokus.</param>
+        public AudioEngine(string dataFolder, string onlyDevice = null, Func<uint> foregroundPid = null)
         {
+            this.onlyDevice = onlyDevice;
+            this.foregroundPid = foregroundPid ?? ForeignForegroundPid;
             Directory.CreateDirectory(dataFolder);
             boostFile = Path.Combine(dataFolder, "boosts.txt");
+            focusFile = Path.Combine(dataFolder, "nur-fokus");
+            touchedFile = Path.Combine(dataFolder, "fokus-stumm.txt");
+            focusOnly = File.Exists(focusFile);
             thread = new Thread(Run) { IsBackground = true, Name = "AudioEngine" };
             thread.SetApartmentState(ApartmentState.MTA);
             thread.Start();
@@ -83,6 +103,20 @@ namespace Mixer
         {
             lock (gate) pendingMute[key] = muted;
             wake.Set();
+        }
+
+        volatile bool focusOnly;
+        /// <summary>Nur die App im Fokus ist zu hören, alle anderen sind stumm. Wird gespeichert.</summary>
+        public bool FocusOnly
+        {
+            get { return focusOnly; }
+            set
+            {
+                focusOnly = value;
+                try { if (value) File.WriteAllText(focusFile, ""); else File.Delete(focusFile); }
+                catch (Exception ex) { Debug.WriteLine(ex); }
+                wake.Set();
+            }
         }
 
         readonly ManualResetEvent scanned = new ManualResetEvent(false);
@@ -101,6 +135,7 @@ namespace Mixer
         void Run()
         {
             LoadBoosts();
+            LoadTouched();
             DateTime nextScan = DateTime.MinValue;
             while (!stop)
             {
@@ -113,6 +148,7 @@ namespace Mixer
                         Scan();
                         nextScan = DateTime.UtcNow.AddMilliseconds(500);
                     }
+                    else FollowFocus();
                     UpdateLevels();
                     Publish();
                 }
@@ -128,6 +164,9 @@ namespace Mixer
             foreach (var app in apps.Values)
                 if (boosts.ContainsKey(app.Key)) StopBoost(app);
             RepairStoredVolumes();
+            foreach (var app in apps.Values)
+                if (app.Silenced) SetMute(app, app.Muted);
+            RepairStoredMutes();
         }
 
         void ApplyPending()
@@ -167,8 +206,8 @@ namespace Mixer
                 App app;
                 if (!apps.TryGetValue(m.Key, out app)) continue;
                 app.Muted = m.Value;
-                foreach (var s in app.Sessions)
-                    try { s.Volume.SetMute(m.Value, IntPtr.Zero); } catch { }
+                if (app.Silenced) Touch(app.Key, !m.Value);
+                SetMute(app, app.Muted || app.Silenced);
             }
         }
 
@@ -189,6 +228,7 @@ namespace Mixer
                     devices.Item(i, out device);
                     string deviceId;
                     device.GetId(out deviceId);
+                    if (onlyDevice != null && deviceId != onlyDevice) continue;
                     manager = CoreAudio.Activate<IAudioSessionManager2>(device);
                     manager.GetSessionEnumerator(out list);
                     int n;
@@ -218,9 +258,13 @@ namespace Mixer
                 }
             }
 
+            foreach (var app in apps.Values) ReadMute(app);
+            uint pid = foregroundPid();
+            if (pid != 0) focusPid = pid;
+            ApplyFocus();
             foreach (var app in apps.Values)
             {
-                if (boosts.ContainsKey(app.Key)) { EnsureBoost(app); ReadMute(app); }
+                if (boosts.ContainsKey(app.Key)) EnsureBoost(app);
                 else ReadVolume(app);
             }
         }
@@ -256,6 +300,7 @@ namespace Mixer
                     apps[key] = app;
                 }
                 var session = new Session { Id = id, DeviceId = deviceId, AppKey = key, Pid = pid, Control = control, State = state };
+                if (touched.Contains(key)) session.Volume.SetMute(false, IntPtr.Zero); // Rest vom letzten Mal, ApplyFocus entscheidet neu
                 app.Sessions.Add(session);
                 sessions[id] = session;
                 seen.Add(id);
@@ -277,13 +322,125 @@ namespace Mixer
             return Path.GetFileNameWithoutExtension(path);
         }
 
+        uint ForeignForegroundPid()
+        {
+            uint pid = Focus.ForegroundPid();
+            return pid == ownPid ? 0 : pid; // Beim Bedienen des Mixers bleibt die vorherige App im Fokus.
+        }
+
+        /// <summary>Reagiert sofort auf einen Wechsel, nicht erst beim nächsten Scan.</summary>
+        void FollowFocus()
+        {
+            uint pid = foregroundPid();
+            bool changed = pid != 0 && pid != focusPid;
+            if (changed) focusPid = pid;
+            if (focusOnly ? changed || !focusApplied : focusApplied) ApplyFocus();
+        }
+
+        void ApplyFocus()
+        {
+            bool active = focusOnly && focusPid != 0;
+            if (!active && !focusApplied) return;
+            focusApplied = active;
+            string focusKey = null;
+            Dictionary<uint, uint> parents = null;
+            HashSet<uint> windows = null;
+            if (active)
+            {
+                string path = Processes.Path(focusPid);
+                focusKey = path != null ? path.ToLowerInvariant() : "pid:" + focusPid;
+                // Der Explorer ist Elternprozess fast aller Programme, seine Unterprozesse gehören nicht zu ihm.
+                if (!focusKey.EndsWith("\\explorer.exe")) { parents = Processes.Parents(); windows = Focus.WithWindow(); }
+            }
+            foreach (var app in apps.Values)
+            {
+                bool silence = active && app.Key != SystemKey && !Routers.Contains(Path.GetFileName(app.Path ?? "").ToLowerInvariant())
+                    && app.Key != focusKey && !BelongsToFocus(app, parents, windows);
+                if (silence)
+                {
+                    if (!app.Silenced && !app.Muted) Touch(app.Key, true);
+                    app.Silenced = true;
+                    SetMute(app, true);
+                }
+                else if (app.Silenced)
+                {
+                    app.Silenced = false;
+                    SetMute(app, app.Muted);
+                }
+            }
+        }
+
+        /// <summary>Hilfsprozesse ohne eigenes Fenster (z. B. WebView2) zählen zur App, die sie gestartet hat; ein Spiel unter Steam nicht.</summary>
+        bool BelongsToFocus(App app, Dictionary<uint, uint> parents, HashSet<uint> windows)
+        {
+            return parents != null && app.Sessions.Any(s => !windows.Contains(s.Pid) && Processes.IsDescendant(s.Pid, focusPid, parents));
+        }
+
+        static void SetMute(App app, bool mute)
+        {
+            foreach (var s in app.Sessions)
+            {
+                try
+                {
+                    bool now;
+                    s.Volume.GetMute(out now);
+                    if (now != mute) s.Volume.SetMute(mute, IntPtr.Zero);
+                }
+                catch (Exception ex) { Debug.WriteLine(ex); }
+            }
+        }
+
+        void Touch(string key, bool on)
+        {
+            if (on ? !touched.Add(key) : !touched.Remove(key)) return;
+            try { File.WriteAllLines(touchedFile, touched, Encoding.UTF8); }
+            catch (Exception ex) { Debug.WriteLine(ex); }
+        }
+
+        void LoadTouched()
+        {
+            try { touched.UnionWith(File.ReadAllLines(touchedFile, Encoding.UTF8)); }
+            catch (IOException) { } // noch keine Datei
+        }
+
+        /// <summary>Apps, die geschlossen wurden, während der Fokus-Modus sie stumm hielt, sollen beim nächsten Start zu hören sein.</summary>
+        void RepairStoredMutes()
+        {
+            if (touched.Count == 0) return;
+            try
+            {
+                using (var store = Registry.CurrentUser.OpenSubKey(VolumeStore))
+                {
+                    if (store == null) return;
+                    foreach (var name in store.GetSubKeyNames())
+                    {
+                        string id;
+                        using (var entry = store.OpenSubKey(name)) id = entry == null ? null : entry.GetValue("") as string;
+                        // id enthält "\Device\HarddiskVolume3\Pfad\App.exe%b{...}", unser Schlüssel ist "c:\pfad\app.exe"
+                        if (id == null || !touched.Any(k => k.Length > 2 && id.IndexOf(k.Substring(2) + "%b", StringComparison.OrdinalIgnoreCase) >= 0)) continue;
+                        using (var key = store.OpenSubKey(name + VolumeValues, true))
+                        {
+                            var value = key == null ? null : key.GetValue("5") as byte[]; // PROPVARIANT mit bool ab Byte 8
+                            if (value == null || value.Length < 10 || value[0] != 11) continue;
+                            value[8] = value[9] = 0;
+                            key.SetValue("5", value, RegistryValueKind.Binary);
+                        }
+                    }
+                }
+                File.Delete(touchedFile);
+            }
+            catch (Exception ex) { Debug.WriteLine(ex); }
+        }
+
         void ReadMute(App app)
         {
+            if (app.Silenced) return; // Das "stumm" der Sitzungen ist dann unseres, nicht das des Nutzers.
             try
             {
                 bool all = app.Sessions.Count > 0;
                 foreach (var s in app.Sessions) { bool m; s.Volume.GetMute(out m); all &= m; }
                 app.Muted = all;
+                if (all) Touch(app.Key, false);
             }
             catch { }
         }
@@ -291,7 +448,6 @@ namespace Mixer
         /// <summary>Übernimmt Änderungen, die außerhalb gemacht wurden (Windows-Mixer oder die App selbst).</summary>
         void ReadVolume(App app)
         {
-            ReadMute(app);
             float max = -1;
             foreach (var s in app.Sessions)
             {
@@ -354,10 +510,8 @@ namespace Mixer
             if (DateTime.UtcNow - app.LastActive > TimeSpan.FromSeconds(30))
             {
                 // Spielt nichts: Streams schließen, damit der PC in den Energiesparmodus gehen kann.
-
                 StopBoost(app);
                 return;
-
             }
 
             // Ein Booster je Prozess; Unterprozesse derselben App sind in der Aufnahme schon enthalten.
@@ -403,6 +557,9 @@ namespace Mixer
             foreach (var s in app.Sessions) SetVolume(s, 1);
         }
 
+        const string VolumeStore = @"Software\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore";
+        const string VolumeValues = @"\{219ED5A0-9CBF-4F3A-B927-37C9E5C5F14F}";
+
         /// <summary>
         /// Windows merkt sich die Lautstärke jeder App in der Registry. Wurde eine App geschlossen, während sie
         /// verstärkt war, steht dort noch unser abgesenkter Wert: auf 100 % zurücksetzen.
@@ -411,12 +568,11 @@ namespace Mixer
         {
             try
             {
-                using (var store = Registry.CurrentUser.OpenSubKey(
-                    @"Software\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore"))
+                using (var store = Registry.CurrentUser.OpenSubKey(VolumeStore))
                 {
                     if (store == null) return;
                     foreach (var name in store.GetSubKeyNames())
-                        using (var key = store.OpenSubKey(name + @"\{219ED5A0-9CBF-4F3A-B927-37C9E5C5F14F}", true))
+                        using (var key = store.OpenSubKey(name + VolumeValues, true))
                         {
                             var value = key == null ? null : key.GetValue("3") as byte[]; // PROPVARIANT mit float ab Byte 8
                             if (value == null || value.Length < 12 || value[0] != 4) continue;
@@ -447,7 +603,7 @@ namespace Mixer
                     catch { }
                 }
                 if (app.Boosters.Count > 0) peak = app.Boosters.Max(b => b.Peak);
-                app.Peak = app.Muted ? 0 : peak;
+                app.Peak = app.Muted || app.Silenced ? 0 : peak;
                 // Wiedergabe beginnt nach einer Pause: Verstärkung sofort wieder starten.
                 if (!wasActive && app.Boosters.Count == 0 && boosts.ContainsKey(app.Key) && app.Sessions.Any(s => s.State == 1))
                     EnsureBoost(app);
@@ -461,7 +617,7 @@ namespace Mixer
                 .Select(a => new AppInfo
                 {
                     Key = a.Key, Name = a.Name, Path = a.Path, Problem = a.Problem, Percent = a.Percent,
-                    Muted = a.Muted, Peak = a.Peak, CanBoost = a.Key != SystemKey
+                    Muted = a.Muted, Silenced = a.Silenced, Peak = a.Peak, CanBoost = a.Key != SystemKey
                 }).ToList();
             lock (gate) snapshot = list;
             scanned.Set();

@@ -11,7 +11,7 @@ if (Test-Path $exe) { try { Remove-Item $exe -ErrorAction Stop } catch { Rename-
     "/resource:$src\Window.xaml,Window.xaml" "/resource:$PSScriptRoot\assets\app.ico,app.ico" `
     "/r:$fw\WPF\PresentationFramework.dll" "/r:$fw\WPF\PresentationCore.dll" "/r:$fw\WPF\WindowsBase.dll" "/r:$fw\System.Xaml.dll" `
     "/r:$fw\System.Windows.Forms.dll" "/r:$fw\System.Drawing.dll" `
-    "$src\CoreAudio.cs" "$src\Booster.cs" "$src\AudioEngine.cs" "$src\Ui.cs" "$src\Program.cs"
+    "$src\CoreAudio.cs" "$src\Booster.cs" "$src\Focus.cs" "$src\AudioEngine.cs" "$src\Ui.cs" "$src\Program.cs"
 if ($LASTEXITCODE) { exit 1 }
 if ($running) { Write-Host "Der Mixer läuft noch in der alten Version: beenden und neu starten." }
 Write-Host "Fertig: $OutDir\Lautstaerkenmixer.exe"

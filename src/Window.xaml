@@ -128,8 +128,11 @@
   <DockPanel>
     <Border DockPanel.Dock="Bottom" Background="{DynamicResource Surface}" Padding="20,12,16,12">
       <DockPanel>
-        <Button x:Name="ResetAll" DockPanel.Dock="Right" Content="Alle auf 100 %" Background="{DynamicResource Track}"/>
-        <CheckBox x:Name="Autostart" Content="Mit Windows starten" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+        <Button x:Name="ResetAll" DockPanel.Dock="Right" Content="Alle auf 100 %" VerticalAlignment="Center" Background="{DynamicResource Track}"/>
+        <StackPanel>
+          <CheckBox x:Name="FocusOnly" Content="Nur die App im Fokus hören" HorizontalAlignment="Left"/>
+          <CheckBox x:Name="Autostart" Content="Mit Windows starten" HorizontalAlignment="Left" Margin="0,10,0,0"/>
+        </StackPanel>
       </DockPanel>
     </Border>
     <Grid>

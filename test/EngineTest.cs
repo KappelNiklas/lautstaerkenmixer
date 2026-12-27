@@ -121,6 +121,28 @@ namespace Mixer
             return -1;
         }
 
+        static uint focus; // simulierter Vordergrund, 0 = keine App
+
+        static bool SessionMuted(IMMDevice device, uint pid)
+        {
+            for (int attempt = 0; attempt < 20; attempt++, Thread.Sleep(250)) // frisch gestarteter Prozess
+            {
+                IAudioSessionEnumerator l;
+                CoreAudio.Activate<IAudioSessionManager2>(device).GetSessionEnumerator(out l);
+                int n;
+                l.GetCount(out n);
+                for (int i = 0; i < n; i++)
+                {
+                    IAudioSessionControl2 c;
+                    l.GetSession(i, out c);
+                    uint p;
+                    c.GetProcessId(out p);
+                    if (p == pid) { bool m; ((ISimpleAudioVolume)c).GetMute(out m); return m; }
+                }
+            }
+            throw new Exception("Sitzung nicht gefunden");
+        }
+
         static int failures;
         static void Check(bool ok, string text) { if (!ok) failures++; Console.WriteLine((ok ? "OK      " : "FEHLER  ") + text); }
 
@@ -139,6 +161,10 @@ namespace Mixer
             }
             string deviceName = args.Length > 0 ? args[0] : "Steam Streaming Speakers";
             var device = Find(deviceName);
+            // Nur dieses Gerät anfassen, damit der Test echte Apps in Ruhe lässt.
+            string deviceId;
+            device.GetId(out deviceId);
+            Func<string, AudioEngine> create = folder => new AudioEngine(folder, deviceId, () => focus);
             string self = Assembly.GetExecutingAssembly().Location;
             string dir = Path.Combine(Path.GetTempPath(), "mixertest" + Process.GetCurrentProcess().Id);
             Directory.CreateDirectory(dir);
@@ -147,7 +173,7 @@ namespace Mixer
             string key = toneExe.ToLowerInvariant();
 
             var player = Play(toneExe, deviceName, "0.3", 60);
-            var engine = new AudioEngine(dir);
+            var engine = create(dir);
             try
             {
                 Thread.Sleep(1500);
@@ -174,7 +200,7 @@ namespace Mixer
                 engine.Shutdown();
                 Check(Math.Abs(SessionVolume(device, (uint)player.Id) - 1) < 0.001, "Nach dem Beenden steht die App wieder auf 100 %");
 
-                engine = new AudioEngine(dir);
+                engine = create(dir);
                 Thread.Sleep(1500);
                 var info = engine.Snapshot().FirstOrDefault(a => a.Key == key);
                 Check(info != null && info.Percent == 200, "Verstärkung nach Neustart gemerkt");
@@ -182,15 +208,64 @@ namespace Mixer
                 player.WaitForExit();
                 Thread.Sleep(1500);
                 engine.Shutdown();
-                player = Play(toneExe, deviceName, "0.8", 30);
+                player = Play(toneExe, deviceName, "0.8", 60);
                 Thread.Sleep(1500);
                 float left = SessionVolume(device, (uint)player.Id);
                 Check(left > 0.99f, "App während Verstärkung geschlossen, Mixer aus, App neu gestartet -> Lautstärke " + left);
 
-                engine = new AudioEngine(dir);
+                engine = create(dir);
                 Thread.Sleep(2500);
                 Measure(device, out tone, out noise, out peak);
                 Check(peak <= 1.0f && noise < -30, "Lauter Ton (0,8) bei 200 % wird sauber begrenzt: Spitze " + peak.ToString("F3") + ", Verzerrung " + noise.ToString("F1") + " dB");
+
+                // Nur die App im Fokus hören. Prozess 4 (System) steht für irgendeine andere App.
+                uint tonePid = (uint)player.Id, other = 4;
+                engine.SetPercent(key, 100);
+                focus = other;
+                engine.FocusOnly = true;
+                Thread.Sleep(300);
+                Check(SessionMuted(device, tonePid), "Fokus-Modus: andere App im Fokus -> stumm");
+                var app = engine.Snapshot().First(a => a.Key == key);
+                Check(app.Silenced && !app.Muted, "Fokus-Modus zählt nicht als Stummschalten durch den Nutzer");
+                focus = tonePid;
+                Thread.Sleep(150);
+                Check(!SessionMuted(device, tonePid), "In den Fokus geholt -> nach höchstens 150 ms hörbar");
+                focus = 0;
+                Thread.Sleep(700);
+                Check(!SessionMuted(device, tonePid), "Taskleiste/Desktop angeklickt -> letzte App bleibt hörbar");
+                focus = other;
+                Thread.Sleep(150);
+                focus = (uint)Process.GetCurrentProcess().Id;
+                Thread.Sleep(150);
+                Check(!SessionMuted(device, tonePid), "Hilfsprozess ohne Fenster gehört zur App, die ihn gestartet hat");
+                engine.SetMuted(key, true);
+                Thread.Sleep(700);
+                focus = other;
+                Thread.Sleep(700);
+                engine.FocusOnly = false;
+                Thread.Sleep(300);
+                Check(SessionMuted(device, tonePid), "Vom Nutzer stummgeschaltet -> bleibt nach dem Fokus-Modus stumm");
+                engine.SetMuted(key, false);
+                Thread.Sleep(300);
+                engine.FocusOnly = true;
+                Thread.Sleep(300);
+                engine.SetPercent(key, 200);
+                Thread.Sleep(1500);
+                Measure(device, out tone, out noise, out peak);
+                Check(tone < 0.001, "Im Hintergrund stumm, auch bei 200 %");
+                engine.Shutdown();
+                Check(!SessionMuted(device, tonePid) && SessionVolume(device, tonePid) > 0.99f, "Mixer beendet -> App wieder hörbar");
+
+                engine = create(dir);
+                Thread.Sleep(1500);
+                Check(engine.FocusOnly && SessionMuted(device, tonePid), "Option nach Neustart gemerkt");
+                player.Kill();
+                player.WaitForExit();
+                Thread.Sleep(1500);
+                engine.Shutdown();
+                player = Play(toneExe, deviceName, "0.3", 30);
+                Thread.Sleep(1500);
+                Check(!SessionMuted(device, (uint)player.Id), "Im Hintergrund geschlossen, Mixer aus, App neu gestartet -> hörbar");
             }
             finally
             {
